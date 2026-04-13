@@ -4,15 +4,16 @@ use crate::style::{Color, Modifier};
 
 /// A zero-allocation iterator over the differences between two buffers of the same width.
 ///
-/// Yields `(x, y, &Cell)` tuples for each cell in `next` that differs from the corresponding cell
-/// in `prev`. Handles multi-width characters (including VS16 emoji trailing cells) and
+/// Yields `(x, y, &Cell)` tuples for each cell in `next` that differs from the
+/// corresponding cell in `prev`.
+/// Handles multi-width characters (including VS16 emoji trailing cells) and
 /// [`CellDiffOption`] directives.
 #[derive(Debug)]
 pub struct BufferDiff<'prev, 'next> {
-    /// The next (current) buffer's cells.
-    next: &'next [Cell],
-    /// The previous buffer's cells.
-    prev: &'prev [Cell],
+    /// The next (current) buffer.
+    next: &'next Buffer,
+    /// The previous buffer.
+    prev: &'prev Buffer,
     /// Buffer width (for `pos_of` calculation).
     area: Rect,
     /// Current position in the flat cell array.
@@ -76,8 +77,8 @@ impl<'prev, 'next> BufferDiff<'prev, 'next> {
         area.height = area.height.min(next.area.height);
 
         Self {
-            next: &next.content,
-            prev: &prev.content,
+            next,
+            prev,
             area,
             pos: 0,
             trailing: None,
@@ -102,11 +103,11 @@ impl<'prev, 'next> BufferDiff<'prev, 'next> {
     fn mark_overwritten(&mut self, start: usize, width: usize, len: usize) {
         let row_width = self.area.width as usize;
         let end = (start + width).min(len);
-        let next_visible = style_is_visible_on_blank(&self.next[start]);
+        let next_visible = style_is_visible_on_blank(&self.next.content[start]);
 
         while self.prev_glyph < end {
             let k = self.prev_glyph;
-            let prev_cell = &self.prev[k];
+            let prev_cell = &self.prev.content[k];
             // A narrow cell covers only itself.
             if is_skip(prev_cell) || prev_cell.cell_width() <= 1 {
                 self.prev_glyph = k + 1;
@@ -128,7 +129,7 @@ impl<'prev, 'next> BufferDiff<'prev, 'next> {
     fn emit_cell(&mut self, index: usize, width: usize, len: usize) -> (u16, u16, &'next Cell) {
         self.mark_overwritten(index, width, len);
         let (x, y) = self.pos_of(index);
-        (x, y, &self.next[index])
+        (x, y, &self.next.content[index])
     }
 
     /// Advances the pending `trailing` state and returns the next cell to emit, if any.
@@ -146,7 +147,7 @@ impl<'prev, 'next> BufferDiff<'prev, 'next> {
                 let j = *next_index;
                 // Advance past this cell; if it is wide, also skip its own trailing column
                 // so the main loop does not emit a spurious EMPTY write over it.
-                let cell_width = self.next[j].cell_width().max(1) as usize;
+                let cell_width = self.next.content[j].cell_width().max(1) as usize;
                 *next_index += cell_width;
                 if deferred_leading_cell.is_none() {
                     *end = (*end).max(*next_index).min(len);
@@ -155,10 +156,12 @@ impl<'prev, 'next> BufferDiff<'prev, 'next> {
                 let prev_symbol = if j < self.covered {
                     Cell::EMPTY.symbol()
                 } else {
-                    self.prev[j].symbol()
+                    self.prev.content[j].symbol()
                 };
-                if !is_skip(&self.next[j])
-                    && (*force || j < self.forced_covered || prev_symbol != self.next[j].symbol())
+                if !is_skip(&self.next.content[j])
+                    && (*force
+                        || j < self.forced_covered
+                        || prev_symbol != self.next.content[j].symbol())
                 {
                     if *next_index > *end {
                         // Redrawing the leading cell will blank the rest of this wide cell.
@@ -183,7 +186,7 @@ impl<'prev, 'next> BufferDiff<'prev, 'next> {
             return Some(self.emit_cell(j, cell_width, len));
         }
         if let Some(i) = deferred {
-            let w = (self.next[i].cell_width() as usize).max(1);
+            let w = (self.next.content[i].cell_width() as usize).max(1);
             return Some(self.emit_cell(i, w, len));
         }
         None
@@ -194,7 +197,7 @@ impl<'next> Iterator for BufferDiff<'_, 'next> {
     type Item = (u16, u16, &'next Cell);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let len = self.next.len().min(self.prev.len());
+        let len = self.next.content.len().min(self.prev.content.len());
 
         // First, yield any pending trailing cells.
         if let Some(item) = self.next_trailing(len) {
@@ -204,11 +207,11 @@ impl<'next> Iterator for BufferDiff<'_, 'next> {
             let i = self.pos;
             self.pos += 1;
 
-            let current = &self.next[i];
+            let current = &self.next.content[i];
             let previous = if i < self.covered {
                 &Cell::EMPTY
             } else {
-                &self.prev[i]
+                &self.prev.content[i]
             };
 
             match current.diff_option {
@@ -998,6 +1001,50 @@ mod tests {
             .map(|(x, y, _)| (x, y))
             .collect();
         assert_eq!(coords, [(2, 0)]);
+    }
+
+    #[cfg(feature = "hyperlinks")]
+    #[test]
+    fn hyperlink_only_diff() {
+        let prev = Buffer::with_lines(["abc"]);
+        let mut next = Buffer::with_lines(["abc"]);
+        next.set_hyperlink(0..1, Some("https://example.com"));
+
+        let diff: Vec<_> = BufferDiff::new(&prev, &next).collect();
+        assert_eq!(diff.len(), 1);
+        let (x, y, cell) = &diff[0];
+        assert_eq!((*x, *y), (0, 0));
+        assert_eq!(cell.symbol(), "a");
+        assert_eq!(cell.hyperlink(), Some("https://example.com"));
+    }
+
+    #[cfg(feature = "hyperlinks")]
+    #[test]
+    fn hyperlink_cleared_diff() {
+        let mut prev = Buffer::with_lines(["abc"]);
+        prev.set_hyperlink(0..1, Some("https://example.com"));
+        let next = Buffer::with_lines(["abc"]);
+
+        let diff: Vec<_> = BufferDiff::new(&prev, &next).collect();
+        assert_eq!(diff.len(), 1);
+        let (x, y, cell) = &diff[0];
+        assert_eq!((*x, *y), (0, 0));
+        assert_eq!(cell.symbol(), "a");
+        assert_eq!(cell.hyperlink(), None);
+    }
+
+    #[cfg(feature = "hyperlinks")]
+    #[test]
+    fn vs16_emoji_hyperlink_diff() {
+        let prev = Buffer::with_lines(["⌨️ab"]);
+        let mut next = Buffer::with_lines(["⌨️ab"]);
+        next.set_hyperlink(0..1, Some("https://example.com"));
+
+        let diff: Vec<_> = BufferDiff::new(&prev, &next).collect();
+        assert_eq!(diff.len(), 1);
+        let (x, _, cell) = &diff[0];
+        assert_eq!(*x, 0);
+        assert_eq!(cell.hyperlink(), Some("https://example.com"));
     }
 
     #[test]
