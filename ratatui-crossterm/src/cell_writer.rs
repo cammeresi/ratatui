@@ -14,6 +14,8 @@ use crate::crossterm::style::{
     Attribute as CrosstermAttribute, Color as CrosstermColor, Colored, Colors as CrosstermColors,
     Print, SetAttribute, SetBackgroundColor, SetColors, SetForegroundColor,
 };
+#[cfg(all(feature = "hyperlinks", feature = "crossterm_0_29"))]
+use crate::crossterm::style::{EndHyperlink, StartHyperlink};
 use crate::crossterm::{Command, QueueableCommand};
 use crate::{IntoCrossterm, attributes};
 
@@ -39,6 +41,10 @@ pub struct CellWriter<'a, W> {
     /// The modifiers of the last cell written.
     modifier: Modifier,
 
+    /// The hyperlink of the last cell written, which stays open until it is changed or ended.
+    #[cfg(all(feature = "hyperlinks", feature = "crossterm_0_29"))]
+    hyperlink: Option<&'a str>,
+
     /// Where the cursor sits after the last cell written, if its advance is known.
     cursor: Option<Position>,
 }
@@ -53,15 +59,19 @@ impl<'a, W: Write> CellWriter<'a, W> {
             #[cfg(feature = "underline-color")]
             underline_color: Color::Reset,
             modifier: Modifier::empty(),
+            #[cfg(all(feature = "hyperlinks", feature = "crossterm_0_29"))]
+            hyperlink: None,
             cursor: None,
         }
     }
 
     /// Writes `cell` at (x, y), sending only the cursor move and style changes it needs.
     #[inline]
-    pub fn write_cell(&mut self, x: u16, y: u16, cell: &Cell) -> io::Result<()> {
+    pub fn write_cell(&mut self, x: u16, y: u16, cell: &'a Cell) -> io::Result<()> {
         self.move_cursor(x, y)?;
         self.set_style(cell)?;
+        #[cfg(all(feature = "hyperlinks", feature = "crossterm_0_29"))]
+        self.set_hyperlink(cell.hyperlink())?;
         self.print(cell)?;
         self.advance_cursor(x, y, cell);
         Ok(())
@@ -134,6 +144,22 @@ impl<'a, W: Write> CellWriter<'a, W> {
         Ok(())
     }
 
+    /// Ends the open hyperlink and starts `link` if it differs from the last cell.
+    #[cfg(all(feature = "hyperlinks", feature = "crossterm_0_29"))]
+    #[inline]
+    fn set_hyperlink(&mut self, link: Option<&'a str>) -> io::Result<()> {
+        if link != self.hyperlink {
+            if self.hyperlink.is_some() {
+                self.queue(EndHyperlink)?;
+            }
+            if let Some(url) = link {
+                self.queue(StartHyperlink::new(url))?;
+            }
+            self.hyperlink = link;
+        }
+        Ok(())
+    }
+
     /// Prints the cell's symbol.
     #[inline]
     fn print(&mut self, cell: &Cell) -> io::Result<()> {
@@ -153,9 +179,11 @@ impl<'a, W: Write> CellWriter<'a, W> {
         };
     }
 
-    /// Resets the terminal's colors and modifiers at the end of a draw, so later output isn't
-    /// styled by the last cell.
+    /// Resets the terminal's colors and modifiers and ends any open hyperlink at the end of a draw,
+    /// so later output isn't styled or linked by the last cell.
     pub fn reset(mut self) -> io::Result<()> {
+        #[cfg(all(feature = "hyperlinks", feature = "crossterm_0_29"))]
+        self.set_hyperlink(None)?;
         // `SetAttribute(Reset)` alone resets colors too on ANSI terminals, but legacy Windows
         // consoles ignore attributes and only honor the explicit color resets.
         self.queue(SetForegroundColor(CrosstermColor::Reset))?;
@@ -510,6 +538,35 @@ mod tests {
         .unwrap();
         expected.extend(reset_output().bytes());
         assert_eq!(actual, String::from_utf8(expected).unwrap());
+    }
+
+    /// A CJK hyperlink spanning multiple wide characters should emit exactly
+    /// one `StartHyperlink` and one `EndHyperlink`, with no internal end/start
+    /// pairs caused by trailing cells.
+    #[cfg(all(feature = "hyperlinks", feature = "crossterm_0_29"))]
+    #[test]
+    fn draw_cjk_hyperlink_single_sequence() {
+        let url = "http://example.com";
+        let start = format!("\x1b]8;;{url}\x1b\\");
+        let end = "\x1b]8;;\x1b\\";
+
+        let mut a = Cell::new("한");
+        a.set_hyperlink(Some(url));
+        let mut b = Cell::new("국");
+        b.set_hyperlink(Some(url));
+
+        // "한" at col 0 (width 2), "국" at col 2 (width 2)
+        let output = draw_to_string(&[(0, 0, &a), (2, 0, &b)]);
+        assert_eq!(
+            output.matches(&start).count(),
+            1,
+            "expected exactly one StartHyperlink: {output:?}"
+        );
+        assert_eq!(
+            output.matches(end).count(),
+            1,
+            "expected exactly one EndHyperlink: {output:?}"
+        );
     }
 
     /// A writer that fails the first write that would take it past `fail_at` bytes, then accepts
