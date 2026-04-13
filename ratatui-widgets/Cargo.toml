@@ -29,6 +29,9 @@ std = ["serde?/std"]
 ## This is useful if you want to save themes to a file.
 serde = ["dep:serde", "ratatui-core/serde"]
 
+## enables propagating OSC 8 hyperlinks through widget rendering (e.g. `Paragraph` wrapping).
+hyperlinks = ["ratatui-core/hyperlinks"]
+
 ## enables portable-atomic integration for targets that don't support atomic types.
 portable-atomic = [
   "dep:portable-atomic-util",
